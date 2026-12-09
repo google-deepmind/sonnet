@@ -11,6 +11,7 @@ py_binary(
     name = "generate",
     srcs = ["generate.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         # pip: absl:app
         # pip: absl/flags

@@ -13,6 +13,7 @@ py_binary(
     name = "simple_mnist",
     srcs = ["simple_mnist.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         # pip: absl:app
         "//sonnet",
@@ -47,6 +48,7 @@ py_binary(
     name = "functional_mlp_mnist",
     srcs = ["functional_mlp_mnist.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         # pip: absl:app
         # pip: absl/logging

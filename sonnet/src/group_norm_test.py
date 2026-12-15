@@ -273,6 +273,40 @@ class GroupNormTest(test_utils.TestCase, parameterized.TestCase):
     for x in np.nditer(outputs):
       self.assertEqual(x, 2.0)
 
+  @parameterized.parameters("NHWC", "NCHW")
+  def testSpatialSizeChangesBetweenCalls(self, data_format):
+    layer = group_norm.GroupNorm(
+        groups=2, create_scale=True, create_offset=True,
+        data_format=data_format)
+    for size in (4, 8):
+      if data_format == "NHWC":
+        shape = [1, size, size, 4]
+      else:
+        shape = [1, 4, size, size]
+      inputs = tf.random.uniform(shape, 0, 10, seed=size)
+      outputs = layer(inputs)
+      self.assertEqual(outputs.shape, shape)
+      fresh = group_norm.GroupNorm(
+          groups=2, create_scale=True, create_offset=True,
+          data_format=data_format)
+      self.assertAllClose(outputs.numpy(), fresh(inputs).numpy())
+
+  def testSpatialSizeAgnosticFunction(self):
+    layer = group_norm.GroupNorm(
+        groups=5, create_scale=False, create_offset=False)
+    inputs_spec = tf.TensorSpec([None, None, None, 10], dtype=tf.float32)
+    params_spec = tf.TensorSpec([None], dtype=tf.float32)
+    function_layer = tf.function(layer).get_concrete_function(
+        inputs_spec, params_spec, params_spec)
+
+    scale = tf.constant(0.5, shape=(10,))
+    offset = tf.constant(2.0, shape=(10,))
+    for shape in ([2, 3, 3, 10], [1, 6, 4, 10]):
+      outputs = function_layer(tf.ones(shape), scale, offset)
+      self.assertEqual(outputs.shape, shape)
+      for x in np.nditer(outputs):
+        self.assertEqual(x, 2.0)
+
   def test5DDataFormatAgnostic(self):
     c_last_layer = group_norm.GroupNorm(
         groups=5, create_scale=False, create_offset=False)

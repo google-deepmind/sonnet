@@ -169,7 +169,17 @@ class GroupNorm(base.Module):
           " original call was rank={} but this call was rank={}.".format(
               self._rank, len(inputs.shape)))
 
-    inputs = tf.reshape(inputs, self._inputs_reshape)
+    # Compute the grouped shape from this call's input rather than the first
+    # call's, so that non-batch dimensions (e.g. height and width) can change.
+    input_shape = tf.shape(inputs)
+    group_shape = tf.constant(self._group_shape, dtype=input_shape.dtype)
+    if self._channel_index == -1:
+      grouped_shape = tf.concat([input_shape[:-1], group_shape], axis=0)
+    else:
+      grouped_shape = tf.concat(
+          [input_shape[:1], group_shape, input_shape[2:]], axis=0)
+
+    inputs = tf.reshape(inputs, grouped_shape)
     mean, var = tf.nn.moments(inputs, self._axis, keepdims=True)
 
     normalized = tf.nn.batch_normalization(
@@ -179,7 +189,7 @@ class GroupNorm(base.Module):
         scale=None,
         offset=None,
         variance_epsilon=self._eps)
-    outputs = tf.reshape(normalized, self._outputs_reshape)
+    outputs = tf.reshape(normalized, input_shape)
     outputs = outputs * scale if scale is not None else outputs
     outputs = outputs + offset if offset is not None else outputs
     return outputs
@@ -218,13 +228,8 @@ class GroupNorm(base.Module):
       raise ValueError(
           "The number of channels must be divisible by the number of groups, "
           "was channels = {}, groups = {}".format(num_channels, self._groups))
+    self._group_shape = [self._groups, num_channels // self._groups]
     if self._channel_index == -1:
-      self._inputs_reshape = [-1] + list(
-          inputs.shape[1:-1]) + [self._groups, num_channels // self._groups]
       self._axis = [a if a != self._rank - 1 else a + 1 for a in self._axis]
     else:
-      self._inputs_reshape = [-1] + [
-          self._groups, num_channels // self._groups
-      ] + list(inputs.shape[2:])
       self._axis = [a if a == 0 else a + 1 for a in self._axis]
-    self._outputs_reshape = [-1] + list(inputs.shape[1:])

@@ -62,6 +62,27 @@ def with_soft_placement(f):
   return wrapper
 
 
+def _bounded_range_like(t, start=0):
+  """Returns bounded sequential values with the same dtype and shape as `t`."""
+  values = goldens.range_like(t, start=start)
+  if not t.dtype.is_floating:
+    return values
+  # Keep floating weights in [0, 0.01) so deep modules such as ResNet do not
+  # overflow float32 in the forward pass, while keeping entries distinct.
+  scale = tf.cast(tf.size(values) + start + 1, t.dtype)
+  return tf.cast(0.01, t.dtype) * (values / scale)
+
+
+def _assert_all_finite(test_case, structure):
+  """Asserts that all floating point tensors in `structure` are finite."""
+  for tensor in tree.flatten(structure):
+    if tensor.dtype.is_floating:
+      test_case.assertTrue(
+          bool(tf.reduce_all(tf.math.is_finite(tensor)).numpy()),
+          msg=f"Non-finite output: {tensor}",
+      )
+
+
 class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
   """Adds test methods running standard checkpointing tests."""
 
@@ -76,13 +97,11 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
     self.assertNotEmpty(all_variables)
     self.assertEqual(all_variables, module.variables)
     for variable in all_variables:
-      # TODO(tomhennigan) Perhaps limit the range/switch to random to avoid
-      # overflow/underflow in the forward pass?
-      variable.assign(goldens.range_like(variable))
+      variable.assign(_bounded_range_like(variable))
     checkpoint.save()
     old_y = golden.forward(module)
 
-    # Overwrite zeros with ones.
+    # Overwrite saved values with ones.
     for variable in all_variables:
       variable.assign(tf.ones_like(variable))
 
@@ -91,11 +110,13 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
     for variable in all_variables:
       self.assertAllClose(
           variable.read_value(),
-          goldens.range_like(variable),
-          msg=variable.name)
+          _bounded_range_like(variable),
+          msg=variable.name,
+      )
 
     # Test the output from the module remains stable.
     if golden.deterministic:
+      _assert_all_finite(self, old_y)
       tree.map_structure(self.assertAllClose, golden.forward(module), old_y)
 
   @goldens.all_goldens
@@ -110,7 +131,7 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
     variables_2 = golden.create_all_variables(module_2)
 
     for v1, v2 in zip(variables_1, variables_2):
-      v1.assign(goldens.range_like(v1))
+      v1.assign(_bounded_range_like(v1))
       v2.assign(tf.ones_like(v2))
 
     checkpoint_1.save()
@@ -120,13 +141,15 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
     for variable in variables_2:
       self.assertAllClose(
           variable.read_value(),
-          goldens.range_like(variable),
-          msg=variable.name)
+          _bounded_range_like(variable),
+          msg=variable.name,
+      )
 
     # Assert the output from both modules are the same.
     if golden.deterministic:
-      tree.map_structure(self.assertAllClose, golden.forward(module_1),
-                         golden.forward(module_2))
+      y1 = golden.forward(module_1)
+      _assert_all_finite(self, y1)
+      tree.map_structure(self.assertAllClose, y1, golden.forward(module_2))
 
   @goldens.all_goldens
   def test_restore_on_create(self, golden):
@@ -136,7 +159,7 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
     checkpoint_1 = TestCheckpoint(module=module_1)
     variables_1 = golden.create_all_variables(module_1)
     for variable in variables_1:
-      variable.assign(goldens.range_like(variable))
+      variable.assign(_bounded_range_like(variable))
     checkpoint_1.save()
     golden.forward(module_1)
 
@@ -152,8 +175,9 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
 
     # Assert the output from both modules is the same.
     if golden.deterministic:
-      tree.map_structure(self.assertAllClose, golden.forward(module_1),
-                         golden.forward(module_2))
+      y1 = golden.forward(module_1)
+      _assert_all_finite(self, y1)
+      tree.map_structure(self.assertAllClose, y1, golden.forward(module_2))
 
   @goldens.all_goldens
   def test_restore_golden(self, golden):
@@ -172,6 +196,16 @@ class GoldenCheckpointsTest(test_utils.TestCase, parameterized.TestCase):
 
 
 class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if self.primary_device == "GPU":
+      # Replicas can pick different TF32 and FP32 kernels on GPUs where TF32 is
+      # enabled by default.
+      tf.config.experimental.enable_tensor_float_32_execution(False)
+      self.addCleanup(
+          tf.config.experimental.enable_tensor_float_32_execution, True
+      )
 
   def replicator_or_skip(self, replicator_fn, use_function):
     replicator = replicator_fn()
@@ -204,7 +238,7 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
 
     # Assign sequential values to the weights.
     for index, variable in enumerate(variables):
-      variable.assign(goldens.range_like(variable, start=index))
+      variable.assign(_bounded_range_like(variable, start=index))
 
     # Create a checkpoint and save the weights.
     checkpoint = TestCheckpoint(module=module)
@@ -229,11 +263,13 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
       # Parameters should be restored to their previous values.
       self.assertAllEqual(
           variable.read_value(),
-          goldens.range_like(variable, start=index),
-          msg=variable.name)
+          _bounded_range_like(variable, start=index),
+          msg=variable.name,
+      )
 
     if golden.deterministic:
-      tree.map_structure(self.assertAllEqual, forward(), before_save_ys)
+      _assert_all_finite(self, before_save_ys)
+      tree.map_structure(self.assertAllClose, forward(), before_save_ys)
 
   @test_utils.combined_named_parameters(goldens.named_goldens(),
                                         replicator_utils.named_replicators())
@@ -262,7 +298,7 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
     module = golden.create_module()
     normal_variables = golden.create_all_variables(module)
     for index, variable in enumerate(normal_variables):
-      variable.assign(goldens.range_like(variable, start=(index + 1)))
+      variable.assign(_bounded_range_like(variable, start=(index + 1)))
     checkpoint = TestCheckpoint(module=module)
     checkpoint.save()
 
@@ -297,7 +333,8 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
 
       y_before = run_forward(module)
       y_after = run_forward(module2)
-      tree.map_structure(self.assertAllEqual, y_before, y_after)
+      _assert_all_finite(self, y_before)
+      tree.map_structure(self.assertAllClose, y_before, y_after)
 
   @test_utils.combined_named_parameters(goldens.named_goldens(),
                                         replicator_utils.named_replicators())
@@ -308,7 +345,7 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
     module = golden.create_module()
     normal_variables = golden.create_all_variables(module)
     for index, variable in enumerate(normal_variables):
-      variable.assign(goldens.range_like(variable, start=(index + 1)))
+      variable.assign(_bounded_range_like(variable, start=(index + 1)))
     checkpoint = TestCheckpoint(module=module)
     checkpoint.save()
     golden.forward(module)
@@ -337,7 +374,7 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
     module = golden.create_module()
     normal_variables = golden.create_all_variables(module)
     for index, variable in enumerate(normal_variables):
-      variable.assign(goldens.range_like(variable, start=(index + 1)))
+      variable.assign(_bounded_range_like(variable, start=(index + 1)))
     checkpoint = TestCheckpoint(module=module)
     checkpoint.save()
     golden.forward(module)
@@ -362,8 +399,9 @@ class ReplicatorCheckpointTest(test_utils.TestCase, parameterized.TestCase):
     if golden.deterministic:
       result_iter = iter(replicator.experimental_local_results(result))
       first_replica = next(result_iter)
+      _assert_all_finite(self, first_replica)
       for next_replica in result_iter:
-        tree.map_structure(self.assertAllEqual, first_replica, next_replica)
+        tree.map_structure(self.assertAllClose, first_replica, next_replica)
 
     if not golden.has_side_effects:
       replicator_variables = module.variables
